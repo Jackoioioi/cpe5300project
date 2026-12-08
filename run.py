@@ -52,10 +52,14 @@ CPU_TYPE = "TimingSimpleCPU"
 MESH_ROWS = 4 ## 4x4 = 16 routers
 
 ##cache coherence protocols to pick from, standard mesi, and modified migratory protocol
+#"stock" is a copy of the unmodified build, saved before any protocol edits:
+#   cp build/X86_MESI_Two_Level/gem5.opt build/gem5-stock.opt
+#"migratory" is the normal build path, which becomes the modified protocol
+#once the SLICC changes are compiled in.
 PROTOCOLS = {
     "stock": Path(os.environ.get(
         "GEM5_BIN", GEM5_ROOT / "build/X86_MESI_Two_Level/gem5.opt")),
-        ##"migratory": GEM5_ROOT / "build/X86_MESI_Migratory/gem5.opt",
+        "migratory": GEM5_ROOT / "build/X86_MESI_Migratory/gem5.opt",
 }
 
 ## Workloads. The input sizes below are STARTING POINTS, not final values.
@@ -73,21 +77,29 @@ PROTOCOLS = {
 WORKLOADS = {
     "locktest": {
         "bin": PROJ / "microbench/locktest",
-        "args": lambda p: f"{p} 20000",
+        "args": lambda p: f"{p} {320000 // p}",
+        "args_small": lambda p: f"{p} {320000 // p}",
     },
     "fft": {
         "bin": SPLASH / "codes/kernels/fft/FFT",
-        "args": lambda p: f"-m16 -p{p} -l6",
+        "args": lambda p: f"-m18 -p{p} -l6",
+        "args_small": lambda p: f"-m16 -p{p} -l6",
     },
     "lu": {
         "bin": SPLASH / "codes/kernels/lu/contiguous_blocks/LU",
-        "args": lambda p: f"-n256 -p{p} -b16",
+        "args": lambda p: f"-n512 -p{p} -b16",
+        "args_small": lambda p: f"-n256 -p{p} -b16",
     },
-    ## TODO: radix and ocean still to wire in
-    ##   radix: SPLASH / codes/kernels/radix/RADIX
-    ##          args  -p{p} -n262144 -r1024
-    ##   ocean: SPLASH / codes/apps/ocean/contiguous_partitions/OCEAN
-    ##          args  -n130 -p{p}
+    "radix": {
+        "bin": SPLASH / "codes/kernels/radix/RADIX",
+        "args": lambda p: f"-p{p} -n1048576 -r1024",
+        "args_small": lambda p: f"-p{p} -n262144 -r1024",
+    },
+    "ocean": {
+        "bin": SPLASH / "codes/apps/ocean/contiguous_partitions/OCEAN",
+        "args": lambda p: f"-n258 -p{p}",
+        "args_small": lambda p: f"-n130 -p{p}",
+    },
 }
 
 THREAD_COUNTS = [1, 4, 8, 16]
@@ -98,9 +110,13 @@ TOPOLOGIES = {
 }
 
 
-def build_command(binary, outdir, workload, threads, topology):
+def build_command(binary, outdir, workload, threads, topology, small):
     ##assemble workload
     spec = WORKLOADS[workload]
+    if small:
+        args = spec["args_small"](threads)
+    else:
+        args = spec["args"](threads)
     return [
         str(binary),
         f"--outdir={outdir}",
@@ -118,48 +134,81 @@ def build_command(binary, outdir, workload, threads, topology):
         f"--options={spec['args'](threads)}",
     ]
 
-
-def run_one(job, timeout, force):
-    ## Run a single configuration. Returns (name, status, seconds).
+##run a gem5 configuration, returns name, status, and run time results
+def run_one(job, timeout, force, small):
     name, binary, outdir, workload, threads, topology = job
     stats = outdir / "stats.txt"
 
-    ##if status file already exists then it was already run so skip
-    ##might change this 
     if stats.exists() and stats.stat().st_size > 0 and not force:
         return (name, "skipped", 0.0)
 
-    ##making subdirectory and building the command for gem5 to run
     outdir.mkdir(parents=True, exist_ok=True)
-    cmd = build_command(binary, outdir, workload, threads, topology)
-    start = time.monotonic() ##start time for testing
+    cmd = build_command(binary, outdir, workload, threads, topology, small)
 
-    with (outdir / "run.log").open("w") as log:
-        result = subprocess.run(
-            cmd,
-            cwd=GEM5_ROOT,
-            stdout=log,
-            stderr=subprocess.STDOUT, ##outputs error returncode on return
-            timeout=timeout,
-        )
+    start = time.monotonic()
+    try:
+        with (outdir / "run.log").open("w") as log:
+            log.write(" ".join(cmd) + "\n\n")
+            log.flush()
+            result = subprocess.run(
+                cmd, cwd=str(GEM5_ROOT), stdout=log,
+                stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return (name, "timeout", time.monotonic() - start)
 
-    end = time.monotonic() - start
+    elapsed = time.monotonic() - start
 
     if result.returncode != 0:
-        return (name, "failed", end)
+        return (name, f"failed(rc={result.returncode})", elapsed)
+    if not stats.exists() or stats.stat().st_size == 0:
+        return (name, "no-stats", elapsed)
+    return (name, "ok", elapsed)
 
-    return (name, "passed", end)
+##check if the requested protocol binaries exist and return
+def resolve_protocols(requested):
+    if requested:
+        for name in requested:
+            if name not in PROTOCOLS:
+                sys.exit(f"unknown protocol: {name}. Known: {list(PROTOCOLS)}")
+            if not PROTOCOLS[name].exists():
+                sys.exit(f"protocol binary missing: {PROTOCOLS[name]}")
+        chosen = list(requested)
+    else:
+        chosen = [n for n in PROTOCOLS if PROTOCOLS[n].exists()]
+        for name in PROTOCOLS:
+            if name not in chosen:
+                print(f"note: skipping '{name}', not built yet "
+                      f"({PROTOCOLS[name]})")
+        if not chosen:
+            sys.exit("no protocol binaries exist. Build gem5 first.")
+
+    ##mesi and modified migratory can't point to same binary or can mess up results and labeling
+    seen = {}
+    for name in chosen:
+        path = PROTOCOLS[name].resolve()
+        if path in seen:
+            sys.exit(
+                f"'{name}' and '{seen[path]}' are the same binary:\n"
+                f"  {path}\n"
+                "save the stock binary before rebuilding modified protocol:\n"
+                "  cp build/X86_MESI_Two_Level/gem5.opt build/gem5-stock.opt")
+        seen[path] = name
+
+    return chosen
 
 
-def parse_args():
-    ap = argparse.ArgumentParser(description="CSC 5300 gem5 sweep",
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+def main():
+    ap = argparse.ArgumentParser(
+        description="CSC 5300 gem5 sweep",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, default=6,
-                    help="simulations to run at once (default 6; you have 6 cores)")
+                    help="simulations to run at once (default 6)")
     ap.add_argument("--timeout", type=int, default=5400,
                     help="seconds before a run is abandoned (default 5400)")
     ap.add_argument("--results", default=str(PROJ / "results"),
                     help="where run directories go")
+    ap.add_argument("--small", action="store_true",
+                    help="use the smaller inputs, for quick checks")
     ap.add_argument("--workload", action="append",
                     help="limit to these workloads (repeatable)")
     ap.add_argument("--threads", action="append", type=int,
@@ -172,48 +221,40 @@ def parse_args():
                     help="redo runs that already have stats.txt")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the matrix and exit")
-    return ap.parse_args()
-
-
-def main():
-    args = parse_args()
+    args = ap.parse_args()
 
     workloads = args.workload or list(WORKLOADS)
     threads = args.threads or THREAD_COUNTS
     topologies = args.topology or list(TOPOLOGIES)
-    protocols = args.protocol or list(PROTOCOLS)
 
+    ##checking if invalid workload/topology inputs
     for w in workloads:
         if w not in WORKLOADS:
             sys.exit(f"unknown workload: {w}")
     for t in topologies:
         if t not in TOPOLOGIES:
             sys.exit(f"unknown topology: {t}")
-    for p in protocols:
-        if p not in PROTOCOLS:
-            sys.exit(f"unknown protocol: {p}. Known: {list(PROTOCOLS)}")
 
-    results_root = Path(args.results)
+    protocols = resolve_protocols(args.protocol)
 
-    ## Sanity-check the binaries before burning a night on a typo. ??????wtf does this mean
-    for p in protocols:
-        if not PROTOCOLS[p].exists():
-            sys.exit(f"protocol binary missing: {PROTOCOLS[p]}")
+    ##make sure all workloads exist
     for w in workloads:
         if not WORKLOADS[w]["bin"].exists():
             sys.exit(f"workload binary missing: {WORKLOADS[w]['bin']}")
 
+    results_root = Path(args.results)
+
+    ##one job for every combination of workload, thread count, topology, protocol
     jobs = []
-    for p in protocols:
+    for proto in protocols:
         for w in workloads:
             for t in threads:
                 for topo in topologies:
-                    name = f"{w}_t{t}_{topo}_{p}"
-                    jobs.append((name, PROTOCOLS[p], results_root / name,
+                    name = f"{w}_t{t}_{topo}_{proto}"
+                    jobs.append((name, PROTOCOLS[proto], results_root / name,
                                  w, t, topo))
 
-    ## Longest-running configurations first, so the slow 16-thread runs are
-    ## not left straggling alone at the end with five idle cores.
+    ##start the biggest thread count run first so finishes early
     jobs.sort(key=lambda j: -j[4])
 
     print(f"{len(jobs)} configurations")
@@ -221,6 +262,7 @@ def main():
     print(f"  threads    : {', '.join(map(str, threads))}")
     print(f"  topologies : {', '.join(topologies)}")
     print(f"  protocols  : {', '.join(protocols)}")
+    print(f"  inputs     : {'small' if args.small else 'full'}")
     print(f"  fabric     : {FABRIC_NODES} nodes, fixed")
     print(f"  results    : {results_root}")
     print()
@@ -231,42 +273,36 @@ def main():
         return
 
     results_root.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    done = 0
+    bad = [] #for any runs that have bad status, for printing later
 
-    ##   pseudocode for the actual sweep
-    ##   started = now, done = 0, bad = []
-    ##   with a ThreadPoolExecutor(max_workers=args.jobs):
-    ##       submit run_one(job, args.timeout, args.force) for every job
-    ##       as each future completes:
-    ##           done += 1
-    ##           print "[done/total] status name (minutes)", flush stdout
-    ##           if status is not "ok" or "skipped", add to bad
-    ##   print total wall time in minutes
-    ##   if bad is non-empty:
-    ##       list each failed config with its status
-    ##       point the user at results/<name>/run.log
-    ##       exit with code 1
-    ##   otherwise print "every configuration produced stats.txt. Now run parse.py."
-
-    start = time.monotonic()
-
-    with ThreadPoolExecutor(max_workers=args.jobs) as executor: ##accidentally was using wrong var before, using args jobs now
+    ##running jobs with threadpool to run concurrently
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         running = []
-        for job in jobs:
-            cur_run = executor.submit(
-                run_one, 
-                job,
-                args.timeout,
-                args.force,
-            )
+        for job in jobs: ##submitting jobs to threadpool scheduler, and adding to running list
+            cur_run = pool.submit(run_one, job, args.timeout, args.force, args.small)
             running.append(cur_run)
 
-        for run in as_completed(running): ##returns whichever tasks completed first, in that order
-            name, status, seconds = run.result()
+        for run in as_completed(running): ##returns whichever completes first
+            name, status, secs = run.result()
+            done += 1
+            print(f"[{done:3d}/{len(jobs)}] {status:14s} {name}  "
+                  f"({secs / 60:.1f} min)", flush=True)
+            if status not in ("ok", "skipped"):
+                bad.append((name, status))
 
-            print(f"{name}: {status} in {seconds / 60:.1f} min\n", flush=True,) ##want to flush output immediately to see in logs 
+    print(f"\nfinished in {(time.monotonic() - started) / 60:.1f} minutes")
 
-    end = time.monotonic() - start
-    print(f"Finished in {end / 60:.1f} minutes\n")
+    if bad:
+        print(f"\n{len(bad)} configurations did not produce results:")
+        for name, status in bad:
+            print(f"  {status:14s} {name}")
+        print("\nLook at results/<name>/run.log for each one.")
+        sys.exit(1)
+
+    print("every configuration produced stats.txt. Now run parse.py.")
+
 
 if __name__ == "__main__":
     main()
