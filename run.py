@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-## run.py - script to sweep every configuration
 ##
-## 4 inputs: workload x thread count x topology x protocol.
+##
+##4 inputs: workload x thread count x topology x protocol.
 ##
 ## constants
 ##   * The simulated fabric is ALWAYS 16 nodes, 16 L2 banks and 16 directories,
@@ -30,7 +30,6 @@
 ##
 ## finished runs are skipped on re-invocation, so an interrupted sweep resumes
 ## where it left off. Pass --force to redo them.
-##
 
 import argparse
 import os
@@ -40,48 +39,37 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-## --------------------------------------------------------------------------
-## Paths. These come from env.sh; override on the command line if you need to.
-## --------------------------------------------------------------------------
+##paths from env.sh for running suprocesses
 GEM5_ROOT = Path(os.environ.get("GEM5_ROOT", Path.home() / "csc5300/gem5"))
 GEM5_SE = Path(os.environ.get("GEM5_SE", GEM5_ROOT / "configs/deprecated/example/se.py"))
 SPLASH = Path(os.environ.get("SPLASH_ROOT", Path.home() / "csc5300/Splash-3"))
 PROJ = Path(os.environ.get("PROJ_ROOT", Path.home() / "csc5300/project"))
 
-## --------------------------------------------------------------------------
-## The fixed machine. Everything here is held constant across every run.
-## --------------------------------------------------------------------------
-FABRIC_NODES = 16          ## cores, L2 banks and directories, always
+##params for gem5 machine
+FABRIC_NODES = 16
 MEM_SIZE = "1GB"
 CPU_TYPE = "TimingSimpleCPU"
-MESH_ROWS = 4              ## 4x4 = 16 routers
+MESH_ROWS = 4 ## 4x4 = 16 routers
 
-## --------------------------------------------------------------------------
-## Protocol arms. Each is a gem5 binary, since the coherence protocol is
-## chosen at BUILD time, not run time.
-##
-## TODO: add the modified build once it exists, e.g.
-##     "migratory": GEM5_ROOT / "build/X86_MESI_Migratory/gem5.opt",
-## --------------------------------------------------------------------------
+##cache coherence protocols to pick from, standard mesi, and modified migratory protocol
 PROTOCOLS = {
     "stock": Path(os.environ.get(
         "GEM5_BIN", GEM5_ROOT / "build/X86_MESI_Two_Level/gem5.opt")),
-    ## do same for modified protocol
+        ##"migratory": GEM5_ROOT / "build/X86_MESI_Migratory/gem5.opt",
 }
 
-## --------------------------------------------------------------------------
 ## Workloads. The input sizes below are STARTING POINTS, not final values.
 ## Calibrate them: every run should finish in under about 15 minutes at 16
 ## threads, or the sweep will not fit in a night. Shrink anything slower and
 ## record the final sizes in the paper.
 ##
-## Constraints worth knowing before you change these:
-##   FFT    2^m points; sqrt(2^m) must be >= thread count
-##   LU     matrix size divisible by the block size
-##   RADIX  key count divisible by the thread count
-##   OCEAN  grid must be a power of two plus two (130, 258, 514, ...)
-##   all Splash-3 kernels want a power-of-two thread count
-## --------------------------------------------------------------------------
+##value constraints:
+##  FFT: 2^m points, sqrt(2^m) must be >= thread count
+##  LU: matrix size divisible by block size
+##  RADIX: key count divisible by thread count
+##  OCEAN: grid must be (n^2) + 2 (ex: instead of 128, 130)
+##  Splash-3 kernels: power of 2 thread count
+
 WORKLOADS = {
     "locktest": {
         "bin": PROJ / "microbench/locktest",
@@ -111,7 +99,7 @@ TOPOLOGIES = {
 
 
 def build_command(binary, outdir, workload, threads, topology):
-    ## Assemble one gem5 invocation.
+    ##assemble workload
     spec = WORKLOADS[workload]
     return [
         str(binary),
@@ -126,9 +114,7 @@ def build_command(binary, outdir, workload, threads, topology):
         *TOPOLOGIES[topology],
         f"--num-l2caches={FABRIC_NODES}",
         f"--num-dirs={FABRIC_NODES}",
-        "-c", str(spec["bin"]),
-        ## The = form matters: Splash-3 arguments start with a dash, and
-        ## argparse would otherwise read them as gem5's own flags.
+        "-c", str(spec["bin"]), ##apparently splah-3 args use -
         f"--options={spec['args'](threads)}",
     ]
 
@@ -246,7 +232,7 @@ def main():
 
     results_root.mkdir(parents=True, exist_ok=True)
 
-    ## TODO: pseudocode for the actual sweep
+    ##   pseudocode for the actual sweep
     ##   started = now, done = 0, bad = []
     ##   with a ThreadPoolExecutor(max_workers=args.jobs):
     ##       submit run_one(job, args.timeout, args.force) for every job
@@ -263,7 +249,7 @@ def main():
 
     start = time.monotonic()
 
-    with ThreadPoolExecutor(max_workers=len(jobs)) as executor:
+    with ThreadPoolExecutor(max_workers=args.jobs) as executor: ##accidentally was using wrong var before, using args jobs now
         running = []
         for job in jobs:
             cur_run = executor.submit(
