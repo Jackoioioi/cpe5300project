@@ -1,35 +1,18 @@
 #!/usr/bin/env python3
-##
-##
-##4 inputs: workload x thread count x topology x protocol.
-##
-## constants
-##   * The simulated fabric is ALWAYS 16 nodes, 16 L2 banks and 16 directories,
-##     no matter how many threads the workload uses. Only the thread count
-##     varies. If the network shrank with the thread count you would be moving
-##     two variables at once and could not attribute any result to either.
-##
-##   * TimingSimpleCPU, not O3. O3 is far slower and 80 runs would not finish.
-##     An in-order core also exposes every cycle of coherence latency, which
-##     makes attribution clean, at the cost of making any improvement an
-##     optimistic bound. Say so in the paper.
-##
-##   * --access-backing-store is needed since Ruby otherwise cannot service the
-##     functional memory reads that syscall emulation performs.
-##
-##	Splash-3 gets -l6, telling it the cache line is 64 bytes. Its default of
-##	16 would make it pad data for the wrong line size and distort exactly the
-##	sharing behaviour this project measures.
-##
-## Usage:
-##     source ~/csc5300/project/env.sh
-##     python3 run.py --dry-run                 // print the matrix, run nothing
-##     python3 run.py --jobs 6                  // run the whole sweep
-##     python3 run.py --jobs 6 --protocol stock // just one protocol arm
-##     python3 run.py --workload locktest --threads 4   // one slice, for testing
-##
-## finished runs are skipped on re-invocation, so an interrupted sweep resumes
-## where it left off. Pass --force to redo them.
+# overall architecture is x86 ARM ISA using w/Ruby memory one L2 each core w/16 cores
+# 4 inputs to run script: workload, thread count, topology, and protocol
+# using 16 nodes, 16 L2 banks and 16 directories, but changing thread counts from 1-16
+# using in-order model w/TimingSimpleCPU
+#
+# Usage:
+#     source ~/csc5300/project/env.sh
+#     python3 run.py --dry-run                 //prints an empty matrix, doesn't run yet
+#     python3 run.py --jobs 6                  //runs the whole sweep
+#     python3 run.py --jobs 6 --protocol stock //runs one coherence protocol
+#     python3 run.py --workload locktest --threads 4   //runs one workload/individual test
+#
+# if run marked as finished, when rerun the sweep it won't run again and just runs the incompleted ones
+# but can use --force if want to redo completed runs, in case of errors
 
 import argparse
 import os
@@ -39,40 +22,34 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-##paths from env.sh for running suprocesses
+#paths from env.sh for running suprocesses
 GEM5_ROOT = Path(os.environ.get("GEM5_ROOT", Path.home() / "csc5300/gem5"))
 GEM5_SE = Path(os.environ.get("GEM5_SE", GEM5_ROOT / "configs/deprecated/example/se.py"))
 SPLASH = Path(os.environ.get("SPLASH_ROOT", Path.home() / "csc5300/Splash-3"))
 PROJ = Path(os.environ.get("PROJ_ROOT", Path.home() / "csc5300/project"))
 
-##params for gem5 machine
+#params for gem5 machine
 FABRIC_NODES = 16
 MEM_SIZE = "1GB"
 CPU_TYPE = "TimingSimpleCPU"
-MESH_ROWS = 4 ## 4x4 = 16 routers
+MESH_ROWS = 4   #4x4 = 16 routers
 
-##cache coherence protocols to pick from, standard mesi, and modified migratory protocol
-#"stock" is a copy of the unmodified build, saved before any protocol edits:
+#cache coherence protocols to pick from, standard mesi, and modified migratory protocol
+#stock is copy of the unmodified mesi build:
 #   cp build/X86_MESI_Two_Level/gem5.opt build/gem5-stock.opt
-#"migratory" is the normal build path, which becomes the modified protocol
-#once the SLICC changes are compiled in.
+#migratory is our modified protocol
 PROTOCOLS = {
     "stock": Path(os.environ.get(
         "GEM5_BIN", GEM5_ROOT / "build/X86_MESI_Two_Level/gem5.opt")),
         "migratory": GEM5_ROOT / "build/X86_MESI_Migratory/gem5.opt",
 }
 
-## Workloads. The input sizes below are STARTING POINTS, not final values.
-## Calibrate them: every run should finish in under about 15 minutes at 16
-## threads, or the sweep will not fit in a night. Shrink anything slower and
-## record the final sizes in the paper.
-##
-##value constraints:
-##  FFT: 2^m points, sqrt(2^m) must be >= thread count
-##  LU: matrix size divisible by block size
-##  RADIX: key count divisible by thread count
-##  OCEAN: grid must be (n^2) + 2 (ex: instead of 128, 130)
-##  Splash-3 kernels: power of 2 thread count
+#param details:
+#  FFT: 2^m points, sqrt(2^m) must be >= thread count
+#  LU: matrix size divisible by block size
+#  RADIX: key count divisible by thread count
+#  OCEAN: grid must be (n^2) + 2 (ex: instead of 128, 130)
+#  Splash-3 kernels: power of 2 thread count
 
 WORKLOADS = {
     "locktest": {
@@ -82,7 +59,7 @@ WORKLOADS = {
     },
     "fft": {
         "bin": SPLASH / "codes/kernels/fft/FFT",
-        "args": lambda p: f"-m18 -p{p} -l6",
+        "args": lambda p: f"-m18 -p{p} -l6", #-l6 means log2 ^6 so we want 64 byte cache line
         "args_small": lambda p: f"-m16 -p{p} -l6",
     },
     "lu": {
@@ -109,9 +86,8 @@ TOPOLOGIES = {
     "mesh": ["--topology=Mesh_XY", f"--mesh-rows={MESH_ROWS}"],
 }
 
-
+#assembling the workload, small for running smaller data set (smaller params)
 def build_command(binary, outdir, workload, threads, topology, small):
-    ##assemble workload
     spec = WORKLOADS[workload]
     if small:
         args = spec["args_small"](threads)
@@ -130,15 +106,16 @@ def build_command(binary, outdir, workload, threads, topology, small):
         *TOPOLOGIES[topology],
         f"--num-l2caches={FABRIC_NODES}",
         f"--num-dirs={FABRIC_NODES}",
-        "-c", str(spec["bin"]), ##apparently splah-3 args use -
+        "-c", str(spec["bin"]), #apparently splah-3 args use -
         f"--options={spec['args'](threads)}",
     ]
 
-##run a gem5 configuration, returns name, status, and run time results
+#run a gem5 configuration, returns name, status, and run time results
 def run_one(job, timeout, force, small):
     name, binary, outdir, workload, threads, topology = job
     stats = outdir / "stats.txt"
 
+    #if previoius run good and not forcing to rerun all then we can skip
     if stats.exists() and stats.stat().st_size > 0 and not force:
         return (name, "skipped", 0.0)
 
@@ -146,7 +123,7 @@ def run_one(job, timeout, force, small):
     cmd = build_command(binary, outdir, workload, threads, topology, small)
 
     start = time.monotonic()
-    try:
+    try: #writing results to log
         with (outdir / "run.log").open("w") as log:
             log.write(" ".join(cmd) + "\n\n")
             log.flush()
@@ -164,17 +141,20 @@ def run_one(job, timeout, force, small):
         return (name, "no-stats", elapsed)
     return (name, "ok", elapsed)
 
-##check if the requested protocol binaries exist and return
-def resolve_protocols(requested):
-    if requested:
+#check if the requested protocol binaries exist and return
+def check_protocols(requested):
+    if requested: #protocol param not required to run, defaults to stock
         for name in requested:
             if name not in PROTOCOLS:
                 sys.exit(f"unknown protocol: {name}. Known: {list(PROTOCOLS)}")
-            if not PROTOCOLS[name].exists():
+            if not PROTOCOLS[name].exists(): ##checking if the path exists
                 sys.exit(f"protocol binary missing: {PROTOCOLS[name]}")
         chosen = list(requested)
     else:
-        chosen = [n for n in PROTOCOLS if PROTOCOLS[n].exists()]
+        chosen = []
+        for prot in PROTOCOLS:
+            if PROTOCOLS[prot].exists():
+                chosen.append(prot)
         for name in PROTOCOLS:
             if name not in chosen:
                 print(f"note: skipping '{name}', not built yet "
@@ -182,7 +162,7 @@ def resolve_protocols(requested):
         if not chosen:
             sys.exit("no protocol binaries exist. Build gem5 first.")
 
-    ##mesi and modified migratory can't point to same binary or can mess up results and labeling
+    #mesi and modified migratory can't point to same binary or can mess up results and labeling
     seen = {}
     for name in chosen:
         path = PROTOCOLS[name].resolve()
@@ -227,7 +207,7 @@ def main():
     threads = args.threads or THREAD_COUNTS
     topologies = args.topology or list(TOPOLOGIES)
 
-    ##checking if invalid workload/topology inputs
+    #checking if invalid workload/topology inputs
     for w in workloads:
         if w not in WORKLOADS:
             sys.exit(f"unknown workload: {w}")
@@ -235,16 +215,17 @@ def main():
         if t not in TOPOLOGIES:
             sys.exit(f"unknown topology: {t}")
 
-    protocols = resolve_protocols(args.protocol)
+    #check if protocol params were given for run, and if paths exist
+    protocols = check_protocols(args.protocol)
 
-    ##make sure all workloads exist
+    #make sure all workloads exist
     for w in workloads:
         if not WORKLOADS[w]["bin"].exists():
             sys.exit(f"workload binary missing: {WORKLOADS[w]['bin']}")
 
     results_root = Path(args.results)
 
-    ##one job for every combination of workload, thread count, topology, protocol
+    #one job for every combination of workload, thread count, topology, protocol
     jobs = []
     for proto in protocols:
         for w in workloads:
@@ -254,7 +235,7 @@ def main():
                     jobs.append((name, PROTOCOLS[proto], results_root / name,
                                  w, t, topo))
 
-    ##start the biggest thread count run first so finishes early
+    #start the biggest thread count run first so finishes early
     jobs.sort(key=lambda j: -j[4])
 
     print(f"{len(jobs)} configurations")
@@ -277,14 +258,14 @@ def main():
     done = 0
     bad = [] #for any runs that have bad status, for printing later
 
-    ##running jobs with threadpool to run concurrently
+    #running jobs with threadpool to run concurrently
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         running = []
-        for job in jobs: ##submitting jobs to threadpool scheduler, and adding to running list
+        for job in jobs: #submitting jobs to threadpool scheduler, and adding to running list
             cur_run = pool.submit(run_one, job, args.timeout, args.force, args.small)
             running.append(cur_run)
 
-        for run in as_completed(running): ##returns whichever completes first
+        for run in as_completed(running): #returns whichever completes first
             name, status, secs = run.result()
             done += 1
             print(f"[{done:3d}/{len(jobs)}] {status:14s} {name}  "
