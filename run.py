@@ -57,6 +57,11 @@ WORKLOADS = {
         "args": lambda p: f"{p} {320000 // p}",
         "args_small": lambda p: f"{p} {320000 // p}",
     },
+    "migrationtest": {
+        "bin": PROJ / "microbench/migrationtest",
+        "args": lambda p: "100000",
+        "args_small": lambda p: "10000",
+    },
     "fft": {
         "bin": SPLASH / "codes/kernels/fft/FFT",
         "args": lambda p: f"-m18 -p{p} -l6", #-l6 means log2 ^6 so we want 64 byte cache line

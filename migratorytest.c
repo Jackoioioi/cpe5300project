@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
     if(argc > 1){
         iters = atol(argv[1]);
     } else {
-        iters = 1000; //idrk how many iterations we want
+        iters = 100000; //idrk how many iterations we want
     }
 
     pthread_t thread;
