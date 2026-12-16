@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """
-parse.py - turn a directory of gem5 runs into tidy CSV files.
+parse.py - turn directory of gem5 runs into tidy CSV files.
 
-Reads every results/<name>/stats.txt, recovers the configuration from the
-directory name, and writes a
-
+Reads every results/<name>/stats.txt
   summary.csv     one row per run, curated columns, plus derived metrics
                   (speedup and parallel efficiency against the 1-thread run,
                   and coherence traffic normalised per thousand instructions)
@@ -15,8 +13,6 @@ directory name, and writes a
 Usage:
     source ~/csc5300/project/env.sh
     python3 parse.py
-    python3 parse.py --results ~/csc5300/project/results-large \\
-                     --out ~/csc5300/project/large
 """
 
 import argparse
@@ -32,7 +28,7 @@ except ImportError:
 
 PROJ = Path(os.environ.get("PROJ_ROOT", Path.home() / "csc5300/project"))
 
-# Directory names look like  fft_t8_mesh_stock
+# format=fft_t8_mesh_stock
 DIRNAME = re.compile(r"^(?P<workload>[^_]+)_t(?P<threads>\d+)_"
                      r"(?P<topology>[^_]+)_(?P<protocol>.+)$")
 
@@ -60,7 +56,7 @@ def read_stats(path):
 
 
 def sum_matching(stats, pattern):
-    """Add up every statistic whose name matches, ex: all 16 cores."""
+    """add every statistic whose name matches, ex: all 16 cores."""
     rx = re.compile(pattern)
     total = 0.0
     found = False
@@ -72,7 +68,7 @@ def sum_matching(stats, pattern):
 
 
 def first_matching(stats, patterns):
-    """Return the first statistic that exists, trying each pattern in turn.
+    """return the first statistic that exists, trying each pattern in turn.
 
     """
     for pattern in patterns:
@@ -84,7 +80,7 @@ def first_matching(stats, patterns):
 
 
 def curated(stats):
-    """The columns the paper actually needs."""
+    """important stats"""
     return {
         "sim_seconds": stats.get("simSeconds", float("nan")),
         "sim_ticks": stats.get("simTicks", float("nan")),
@@ -115,7 +111,7 @@ def curated(stats):
             r"^system\.ruby\.network\.average_hops$",
         ]),
 
-        # Cache behaviour, summed over every L1 and L2 controller.
+        # l1 and l2 stats
         "l1d_demand_misses": sum_matching(
             stats, r"l1_cntrl\d+\.L1Dcache\.m_demand_misses$"),
         "l1d_demand_hits": sum_matching(
