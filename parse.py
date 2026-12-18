@@ -1,19 +1,13 @@
 #!/usr/bin/env python3
-"""
-parse.py - turn directory of gem5 runs into tidy CSV files.
+#
+#  summary.csv    
+#  ruby_long.csv   longer format, one row per (run, statistic). Every Ruby
+#                 statistic is here
+#
+# Usage:
+#   source ~/csc5300/project/env.sh
+#   python3 parse.py
 
-Reads every results/<name>/stats.txt
-  summary.csv     one row per run, curated columns, plus derived metrics
-                  (speedup and parallel efficiency against the 1-thread run,
-                  and coherence traffic normalised per thousand instructions)
-
-  ruby_long.csv   longer format, one row per (run, statistic). Every Ruby
-                  statistic is here
-
-Usage:
-    source ~/csc5300/project/env.sh
-    python3 parse.py
-"""
 
 import argparse
 import os
@@ -32,7 +26,7 @@ PROJ = Path(os.environ.get("PROJ_ROOT", Path.home() / "csc5300/project"))
 DIRNAME = re.compile(r"^(?P<workload>[^_]+)_t(?P<threads>\d+)_"
                      r"(?P<topology>[^_]+)_(?P<protocol>.+)$")
 
-# A stats.txt line is = name  value  [trailing]
+#  stats.txt line is = name  value  [trailing]
 
 STATLINE = re.compile(r"^(?P<name>\S+)\s+(?P<value>\S+)(?:\s+.*)?$")
 
